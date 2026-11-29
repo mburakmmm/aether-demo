@@ -1,0 +1,50 @@
+# Process-once schema migrate. Run before serve (never inside build()).
+
+import nox.fs
+import nox.os
+from nox.os import OsError
+from nox.postgres import Connection
+from nox.db import Row, Statement
+import db
+
+def _env_or(name: str, default: str) -> str:
+    try:
+        return nox.os.getenv(name)
+    except OsError:
+        return default
+
+def _read_sql(path: str) -> str:
+    return nox.fs.read_to_string(path)
+
+def _already_applied(conn: Connection, version: str) -> bool:
+    stmt: Statement = conn.prepare("SELECT version FROM schema_migrations WHERE version = ?")
+    stmt.bind_str(1, version)
+    rows: list[Row] = stmt.query()
+    return len(rows) > 0
+
+def _mark_applied(conn: Connection, version: str) -> None:
+    stmt: Statement = conn.prepare("INSERT INTO schema_migrations(version) VALUES (?)")
+    stmt.bind_str(1, version)
+    stmt.execute()
+
+def apply_file(conn: Connection, version: str, path: str) -> None:
+    if _already_applied(conn, version):
+        print("skip " + version)
+        return
+    sql: str = _read_sql(path)
+    conn.execute(sql)
+    if not _already_applied(conn, version):
+        _mark_applied(conn, version)
+    print("applied " + version)
+
+def run_migrate() -> None:
+    root: str = _env_or("DEMO_ROOT", ".")
+    conn: Connection = db.open_conn()
+    try:
+        conn.execute("CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())")
+        apply_file(conn, "001_init", root + "/migrations/001_init.sql")
+        print("migrate ok")
+    finally:
+        conn.close()
+
+run_migrate()

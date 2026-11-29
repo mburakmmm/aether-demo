@@ -1,0 +1,11 @@
+{
+  "name": "aether-demo",
+  "entry": "main.nox",
+  "requires": [
+    {
+      "alias": "aether",
+      "repo": "github.com/mburakmmm/aether",
+      "ref": "v0.17.0"
+    }
+  ]
+}

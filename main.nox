@@ -1,0 +1,278 @@
+# aether-demo — reference Nest-style API on Aether 0.17+ (Postgres + JWT + OpenAPI).
+
+import nox.os
+from nox.os import OsError
+import nox.http
+import nox.json
+import nox.log
+import nox.time
+from nox.http import HttpRequest, HttpResponse
+import aether.application
+import aether.server
+import aether.config
+import aether.jwt
+import aether.logx
+from aether.application import Application, EMPTY_HEADERS
+from aether.config import Config
+from aether.module import ModuleBuilder, RouteOptions
+from aether.context import HttpContext
+from aether.response import json_ok, json_created, json_no_content
+from aether.errors import NotFoundError, UnauthorizedError, ConflictError, ValidationError
+from aether.dto import DtoSchema
+from aether.guard import jwt_bearer
+from aether.interceptor import InterceptorFns, make_interceptor
+import db
+import store
+from store import Store, UserRecord, NoteRecord
+
+def _env_or(name: str, default: str) -> str:
+    try:
+        return nox.os.getenv(name)
+    except OsError:
+        return default
+
+def jwt_secret() -> str:
+    s: str = _env_or("DEMO_JWT_SECRET", "")
+    if len(s) == 0:
+        s = "aether-demo-dev-secret-change-me-32b"
+    return s
+
+def claims_sub(claims_json: str) -> str:
+    v: JsonValue = nox.json.parse(claims_json)
+    i: int = 0
+    n: int = nox.json.object_len(v)
+    while i < n:
+        if nox.json.object_key(v, i) == "sub":
+            val: JsonValue = nox.json.object_value(v, i)
+            if nox.json.is_string(val):
+                return nox.json.as_string(val)
+            if nox.json.is_number(val):
+                return str(int(nox.json.as_number(val)))
+        i = i + 1
+    return ""
+
+def current_user_id(ctx: HttpContext) -> int:
+    raw: str = claims_sub(ctx.jwt_claims())
+    if len(raw) == 0:
+        raise UnauthorizedError("missing or invalid credentials")
+    return int(raw)
+
+def access_log_interceptor() -> InterceptorFns:
+    def before_fn(ctx: HttpContext) -> HttpResponse | None:
+        ctx.set_request_value("demo.t0", str(nox.time.monotonic_ns() // 1000000))
+        return None
+
+    def after_fn(ctx: HttpContext, resp: HttpResponse) -> HttpResponse:
+        t0_s: str = ctx.get_request_value("demo.t0")
+        t0: int = 0
+        if len(t0_s) > 0:
+            t0 = int(t0_s)
+        elapsed: int = nox.time.monotonic_ns() // 1000000 - t0
+        fields: dict[str, str] = {}
+        fields["method"] = ctx.method
+        fields["path"] = ctx.path
+        fields["status"] = str(resp.status)
+        fields["elapsed_ms"] = str(elapsed)
+        aether.logx.info("http_request", fields)
+        return resp
+
+    return make_interceptor(before_fn, after_fn)
+
+class ApiModule:
+    _store: Store
+    _secret: str
+
+    def __init__(self: ApiModule, svc: Store, secret: str) -> None:
+        self._store = svc
+        self._secret = secret
+
+    def configure(self: ApiModule, m: ModuleBuilder) -> None:
+        m.use_interceptor(access_log_interceptor())
+        m.prefix("/api")
+
+        register_schema: DtoSchema = DtoSchema("Register")
+        register_schema.require_format("email", "string", "email")
+        register_schema.require("password", "string")
+
+        login_schema: DtoSchema = DtoSchema("Login")
+        login_schema.require_format("email", "string", "email")
+        login_schema.require("password", "string")
+
+        token_schema: DtoSchema = DtoSchema("TokenResponse")
+        token_schema.require("access_token", "string")
+        token_schema.require("token_type", "string")
+        token_schema.require("expires_in", "string")
+
+        user_schema: DtoSchema = DtoSchema("User")
+        user_schema.require("id", "string")
+        user_schema.require("email", "string")
+
+        note_schema: DtoSchema = DtoSchema("Note")
+        note_schema.require("id", "string")
+        note_schema.require("user_id", "string")
+        note_schema.require("title", "string")
+        note_schema.require("body", "string")
+
+        create_note_schema: DtoSchema = DtoSchema("CreateNote")
+        create_note_schema.require("title", "string")
+        create_note_schema.optional("body", "string")
+
+        m.post_body("/auth/register", self._register(), "Register", register_schema, user_schema)
+        m.post_body("/auth/login", self._login(), "Login", login_schema, token_schema)
+
+        protected: RouteOptions = RouteOptions()
+        protected.summary = "List notes"
+        gs: list[(HttpContext) -> bool] = protected.guards
+        gs.append(jwt_bearer(self._secret))
+        protected.guards = gs
+        m.route("GET", "/notes", self._list_notes(), protected)
+
+        create_opts: RouteOptions = RouteOptions()
+        create_opts.summary = "Create note"
+        create_opts.has_input = True
+        create_opts.input_schema = create_note_schema
+        create_opts.has_output = True
+        create_opts.output_schema = note_schema
+        create_opts.success_status = 201
+        cgs: list[(HttpContext) -> bool] = create_opts.guards
+        cgs.append(jwt_bearer(self._secret))
+        create_opts.guards = cgs
+        m.route("POST", "/notes", self._create_note(), create_opts)
+
+        get_opts: RouteOptions = RouteOptions()
+        get_opts.summary = "Get note"
+        get_opts.has_output = True
+        get_opts.output_schema = note_schema
+        ggs: list[(HttpContext) -> bool] = get_opts.guards
+        ggs.append(jwt_bearer(self._secret))
+        get_opts.guards = ggs
+        m.route("GET", "/notes/:id", self._get_note(), get_opts)
+
+        del_opts: RouteOptions = RouteOptions()
+        del_opts.summary = "Delete note"
+        dgs: list[(HttpContext) -> bool] = del_opts.guards
+        dgs.append(jwt_bearer(self._secret))
+        del_opts.guards = dgs
+        m.route("DELETE", "/notes/:id", self._delete_note(), del_opts)
+
+    def _register(self: ApiModule) -> (HttpContext) -> HttpResponse:
+        def register(ctx: HttpContext) -> HttpResponse:
+            email: str = ctx.input_str("email")
+            password: str = ctx.input_str("password")
+            if len(password) < 8:
+                details: list[str] = []
+                details.append("password must be at least 8 characters")
+                raise ValidationError("invalid password", details)
+            existing: UserRecord | None = self._store.find_user_by_email(email)
+            if existing != None:
+                raise ConflictError("email already registered")
+            user: UserRecord = self._store.create_user(email, password)
+            return json_created(store.user_json(user))
+        return register
+
+    def _login(self: ApiModule) -> (HttpContext) -> HttpResponse:
+        def login(ctx: HttpContext) -> HttpResponse:
+            email: str = ctx.input_str("email")
+            password: str = ctx.input_str("password")
+            user: UserRecord | None = self._store.verify_password(email, password)
+            if user == None:
+                raise UnauthorizedError("missing or invalid credentials")
+            found: UserRecord = user
+            exp: int = store.now_unix() + 3600
+            payload: str = "{\"sub\":\"" + str(found.id) + "\",\"email\":" + nox.json.dump_string(found.email) + "}"
+            token: str = aether.jwt.encode(self._secret, payload, exp)
+            body: str = "{\"access_token\":" + nox.json.dump_string(token)
+            body = body + ",\"token_type\":\"Bearer\",\"expires_in\":\"3600\"}"
+            return json_ok(body)
+        return login
+
+    def _list_notes(self: ApiModule) -> (HttpContext) -> HttpResponse:
+        def list_notes(ctx: HttpContext) -> HttpResponse:
+            uid: int = current_user_id(ctx)
+            notes: list[NoteRecord] = self._store.list_notes(uid)
+            return json_ok(store.notes_json(notes))
+        return list_notes
+
+    def _create_note(self: ApiModule) -> (HttpContext) -> HttpResponse:
+        def create_note(ctx: HttpContext) -> HttpResponse:
+            uid: int = current_user_id(ctx)
+            title: str = ctx.input_str("title")
+            body: str = ctx.validated_body().get_str_or("body", "")
+            note: NoteRecord = self._store.create_note(uid, title, body)
+            return json_created(store.note_json(note))
+        return create_note
+
+    def _get_note(self: ApiModule) -> (HttpContext) -> HttpResponse:
+        def get_note(ctx: HttpContext) -> HttpResponse:
+            uid: int = current_user_id(ctx)
+            nid: int = int(ctx.param("id"))
+            note: NoteRecord | None = self._store.get_note(uid, nid)
+            if note == None:
+                raise NotFoundError("note not found")
+            found: NoteRecord = note
+            return json_ok(store.note_json(found))
+        return get_note
+
+    def _delete_note(self: ApiModule) -> (HttpContext) -> HttpResponse:
+        def delete_note(ctx: HttpContext) -> HttpResponse:
+            uid: int = current_user_id(ctx)
+            nid: int = int(ctx.param("id"))
+            if not self._store.delete_note(uid, nid):
+                raise NotFoundError("note not found")
+            return json_no_content()
+        return delete_note
+
+def build(app: Application) -> None:
+    # Worker-local DB connection (see docs/SCOPE.md). Migrations stay process-once.
+    svc: Store = Store(db.open_conn())
+    secret: str = jwt_secret()
+    ApiModule(svc, secret).configure(app.module())
+
+cfg: Config = aether.config.load()
+aether.application.boot_for_serve(cfg, build)
+
+def handle(req: HttpRequest) -> HttpResponse:
+    return aether.application.dispatch_from_parts(
+        req.method, req.target, req.body, req.headers, req.peer_addr, cfg, build, req.conn
+    )
+
+def handle_bare(req: HttpRequest) -> HttpResponse:
+    return aether.application.dispatch_from_parts(
+        req.method, req.target, req.body, EMPTY_HEADERS, req.peer_addr, cfg, build
+    )
+
+def make_handle() -> (HttpRequest) -> HttpResponse:
+    aether.application.boot_with_config(cfg, build)
+    aether.application.arm_drain(cfg.port)
+    def bound(req: HttpRequest) -> HttpResponse:
+        return aether.application.dispatch_from_parts(
+            req.method, req.target, req.body, req.headers, req.peer_addr, cfg, build, req.conn
+        )
+    return bound
+
+def make_handle_bare() -> (HttpRequest) -> HttpResponse:
+    aether.application.boot_with_config(cfg, build)
+    aether.application.arm_drain(cfg.port)
+    def bound(req: HttpRequest) -> HttpResponse:
+        return aether.application.dispatch_from_parts(
+            req.method, req.target, req.body, EMPTY_HEADERS, req.peer_addr, cfg, build
+        )
+    return bound
+
+aether.server.print_listen(cfg, aether.server.serve_mode(cfg, False))
+try:
+    workers: int = aether.server.effective_workers(cfg)
+    aether.server.apply_pool_workers(cfg)
+    want_headers: bool = aether.server.materialize_request_headers(cfg)
+    if aether.server.use_os_workers(cfg):
+        if want_headers:
+            nox.http.serve_multicore(cfg.port, make_handle, workers)
+        else:
+            nox.http.serve_multicore(cfg.port, make_handle_bare, workers)
+    else:
+        if want_headers:
+            nox.http.serve(cfg.port, handle)
+        else:
+            nox.http.serve(cfg.port, handle_bare)
+finally:
+    aether.application.finalize_serve(cfg)

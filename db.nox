@@ -1,0 +1,44 @@
+# aether-demo db — Postgres connection helpers (outside Aether core).
+
+import nox.os
+from nox.os import OsError
+import nox.postgres
+from nox.postgres import Connection
+from nox.db import Row
+
+def _env_or(name: str, default: str) -> str:
+    try:
+        return nox.os.getenv(name)
+    except OsError:
+        return default
+
+def conninfo() -> str:
+    url: str = _env_or("DATABASE_URL", "")
+    if len(url) > 0:
+        return url
+    host: str = _env_or("PGHOST", "127.0.0.1")
+    port: str = _env_or("PGPORT", "54329")
+    user: str = _env_or("PGUSER", "aether")
+    password: str = _env_or("PGPASSWORD", "aether")
+    dbname: str = _env_or("PGDATABASE", "aether_demo")
+    return "host=" + host + " port=" + port + " user=" + user + " password=" + password + " dbname=" + dbname
+
+def open_conn() -> Connection:
+    return nox.postgres.open(conninfo())
+
+def row_str(row: Row, name: str) -> str:
+    i: int = 0
+    n: int = row.column_count()
+    while i < n:
+        if row.column_name(i) == name:
+            if row.is_null(i):
+                return ""
+            return row.get_str(i)
+        i = i + 1
+    return ""
+
+def row_int(row: Row, name: str) -> int:
+    s: str = row_str(row, name)
+    if len(s) == 0:
+        return 0
+    return int(s)

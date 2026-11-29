@@ -1,0 +1,6 @@
+nox.lock
+.nox/
+*.o
+*.exe
+.DS_Store
+/tmp/

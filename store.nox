@@ -1,0 +1,167 @@
+# Domain stores backed by Postgres (worker-local Connection).
+
+import nox.crypto
+import nox.json
+import nox.time
+from nox.postgres import Connection
+from nox.db import Row, Statement
+import db
+
+class UserRecord:
+    id: int
+    email: str
+
+    def __init__(self: UserRecord, id: int, email: str) -> None:
+        self.id = id
+        self.email = email
+
+class NoteRecord:
+    id: int
+    user_id: int
+    title: str
+    body: str
+
+    def __init__(self: NoteRecord, id: int, user_id: int, title: str, body: str) -> None:
+        self.id = id
+        self.user_id = user_id
+        self.title = title
+        self.body = body
+
+class Store:
+    _conn: Connection
+
+    def __init__(self: Store, conn: Connection) -> None:
+        self._conn = conn
+
+    def close(self: Store) -> None:
+        self._conn.close()
+
+    def find_user_by_email(self: Store, email: str) -> UserRecord | None:
+        stmt: Statement = self._conn.prepare("SELECT id, email FROM users WHERE email = ?")
+        stmt.bind_str(1, email)
+        rows: list[Row] = stmt.query()
+        if len(rows) == 0:
+            return None
+        row: Row = rows[0]
+        return UserRecord(db.row_int(row, "id"), db.row_str(row, "email"))
+
+    def verify_password(self: Store, email: str, password: str) -> UserRecord | None:
+        stmt: Statement = self._conn.prepare("SELECT id, email, password_hash FROM users WHERE email = ?")
+        stmt.bind_str(1, email)
+        rows: list[Row] = stmt.query()
+        if len(rows) == 0:
+            return None
+        row: Row = rows[0]
+        hash_v: str = db.row_str(row, "password_hash")
+        if not nox.crypto.argon2_verify(hash_v, password):
+            return None
+        return UserRecord(db.row_int(row, "id"), db.row_str(row, "email"))
+
+    def create_user(self: Store, email: str, password: str) -> UserRecord:
+        hash_v: str = nox.crypto.argon2_hash(password)
+        stmt: Statement = self._conn.prepare(
+            "INSERT INTO users(email, password_hash) VALUES (?, ?) RETURNING id, email"
+        )
+        stmt.bind_str(1, email)
+        stmt.bind_str(2, hash_v)
+        rows: list[Row] = stmt.query()
+        row: Row = rows[0]
+        return UserRecord(db.row_int(row, "id"), db.row_str(row, "email"))
+
+    def list_notes(self: Store, user_id: int) -> list[NoteRecord]:
+        stmt: Statement = self._conn.prepare(
+            "SELECT id, user_id, title, body FROM notes WHERE user_id = ? ORDER BY id ASC"
+        )
+        stmt.bind_int(1, user_id)
+        rows: list[Row] = stmt.query()
+        out: list[NoteRecord] = []
+        i: int = 0
+        while i < len(rows):
+            row: Row = rows[i]
+            out.append(NoteRecord(
+                db.row_int(row, "id"),
+                db.row_int(row, "user_id"),
+                db.row_str(row, "title"),
+                db.row_str(row, "body")
+            ))
+            i = i + 1
+        return out
+
+    def get_note(self: Store, user_id: int, note_id: int) -> NoteRecord | None:
+        stmt: Statement = self._conn.prepare(
+            "SELECT id, user_id, title, body FROM notes WHERE id = ? AND user_id = ?"
+        )
+        stmt.bind_int(1, note_id)
+        stmt.bind_int(2, user_id)
+        rows: list[Row] = stmt.query()
+        if len(rows) == 0:
+            return None
+        row: Row = rows[0]
+        return NoteRecord(
+            db.row_int(row, "id"),
+            db.row_int(row, "user_id"),
+            db.row_str(row, "title"),
+            db.row_str(row, "body")
+        )
+
+    def create_note(self: Store, user_id: int, title: str, body: str) -> NoteRecord:
+        stmt: Statement = self._conn.prepare(
+            "INSERT INTO notes(user_id, title, body) VALUES (?, ?, ?) RETURNING id, user_id, title, body"
+        )
+        stmt.bind_int(1, user_id)
+        stmt.bind_str(2, title)
+        stmt.bind_str(3, body)
+        rows: list[Row] = stmt.query()
+        row: Row = rows[0]
+        return NoteRecord(
+            db.row_int(row, "id"),
+            db.row_int(row, "user_id"),
+            db.row_str(row, "title"),
+            db.row_str(row, "body")
+        )
+
+    def delete_note(self: Store, user_id: int, note_id: int) -> bool:
+        stmt: Statement = self._conn.prepare("DELETE FROM notes WHERE id = ? AND user_id = ?")
+        stmt.bind_int(1, note_id)
+        stmt.bind_int(2, user_id)
+        n: int = stmt.execute()
+        return n > 0
+
+def note_json(n: NoteRecord) -> str:
+    data: dict[str, str] = {}
+    data["id"] = str(n.id)
+    data["user_id"] = str(n.user_id)
+    data["title"] = n.title
+    data["body"] = n.body
+    return _encode_map(data)
+
+def _encode_map(data: dict[str, str]) -> str:
+    keys: list[str] = data.keys()
+    out: str = "{"
+    i: int = 0
+    while i < len(keys):
+        k: str = keys[i]
+        if i > 0:
+            out = out + ","
+        out = out + nox.json.dump_string(k) + ":" + nox.json.dump_string(data[k])
+        i = i + 1
+    return out + "}"
+
+def user_json(u: UserRecord) -> str:
+    data: dict[str, str] = {}
+    data["id"] = str(u.id)
+    data["email"] = u.email
+    return _encode_map(data)
+
+def notes_json(notes: list[NoteRecord]) -> str:
+    out: str = "["
+    i: int = 0
+    while i < len(notes):
+        if i > 0:
+            out = out + ","
+        out = out + note_json(notes[i])
+        i = i + 1
+    return out + "]"
+
+def now_unix() -> int:
+    return nox.time.now_ms() // 1000
