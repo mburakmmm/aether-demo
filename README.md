@@ -1,6 +1,8 @@
 # aether-demo
 
-Reference Nest-style HTTP API built on **Aether ≥ 0.17.0** (Nox ≥ 2.2.113).
+Reference Nest-style HTTP API built on **Aether ≥ 0.17.1** (Nox ≥ 2.2.113).
+
+Repo: https://github.com/mburakmmm/aether-demo
 
 This repo stays **outside** the Aether core. Postgres access, JWT login, migrate, and dogfood live here so the framework package stays thin.
 
