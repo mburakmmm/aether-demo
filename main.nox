@@ -13,7 +13,7 @@ import aether.config
 import aether.jwt
 import aether.logx
 from aether.application import Application, EMPTY_HEADERS
-from aether.config import Config
+from aether.config import Config, ConfigError
 from aether.module import ModuleBuilder, RouteOptions
 from aether.context import HttpContext
 from aether.response import json_ok, json_created, json_no_content
@@ -31,11 +31,14 @@ def _env_or(name: str, default: str) -> str:
     except OsError:
         return default
 
-def jwt_secret() -> str:
+def jwt_secret(cfg: Config) -> str:
     s: str = _env_or("DEMO_JWT_SECRET", "")
-    if len(s) == 0:
-        s = "aether-demo-dev-secret-change-me-32b"
-    return s
+    if len(s) > 0:
+        return s
+    # Development/test may use a fixed local secret. Production must set env.
+    if cfg.is_production():
+        raise ConfigError("DEMO_JWT_SECRET is required when AETHER_ENV=production")
+    return "aether-demo-dev-secret-change-me-32b"
 
 def claims_sub(claims_json: str) -> str:
     v: JsonValue = nox.json.parse(claims_json)
@@ -225,10 +228,15 @@ class ApiModule:
 def build(app: Application) -> None:
     # Worker-local DB connection (see docs/SCOPE.md). Migrations stay process-once.
     svc: Store = Store(db.open_conn())
-    secret: str = jwt_secret()
+    secret: str = jwt_secret(app.config)
     ApiModule(svc, secret).configure(app.module())
+    def close_store() -> None:
+        svc.close()
+    app.on_shutdown(close_store)
 
 cfg: Config = aether.config.load()
+# Fail fast before serve if production secret is missing.
+ignored_secret: str = jwt_secret(cfg)
 aether.application.boot_for_serve(cfg, build)
 
 def handle(req: HttpRequest) -> HttpResponse:

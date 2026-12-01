@@ -1,6 +1,6 @@
 # aether-demo
 
-Reference Nest-style HTTP API built on **Aether ≥ 0.17.1** (Nox ≥ 2.2.113).
+Reference Nest-style HTTP API built on **Aether ≥ 0.17.2** (Nox ≥ 2.2.113).
 
 Repo: https://github.com/mburakmmm/aether-demo
 
@@ -15,7 +15,7 @@ This repo stays **outside** the Aether core. Postgres access, JWT login, migrate
 | DTO validation | register / login / create-note schemas |
 | OpenAPI + Swagger | `GET /openapi.json`, `GET /docs` |
 | Structured request log | module interceptor → `aether.logx.info("http_request", …)` |
-| Health + drain | built-in `GET /health`; `AETHER_SHUTDOWN_ROUTE=1` |
+| Health + drain | built-in `GET /health`; `AETHER_SHUTDOWN_ROUTE` default off |
 | Migrate | `scripts/migrate.sh` (process-once, never inside `build()`) |
 
 ## Quick start
@@ -35,8 +35,9 @@ Defaults: Postgres on `localhost:54329`, API on `:3080`.
 Env knobs:
 
 - `DATABASE_URL` or `PGHOST` / `PGPORT` / `PGUSER` / `PGPASSWORD` / `PGDATABASE`
-- `DEMO_JWT_SECRET` (required in real deploys)
-- `AETHER_*` — see [Aether OPERATIONS](../aether/docs/OPERATIONS.md)
+- `DEMO_JWT_SECRET` — required when `AETHER_ENV=production` (dev has a local default)
+- `AETHER_SHUTDOWN_ROUTE` — default **off** in `scripts/up.sh`; enable only behind a trusted network
+- `AETHER_*` — see [Aether OPERATIONS](https://github.com/mburakmmm/aether/blob/master/docs/OPERATIONS.md)
 
 ## Layout
 
